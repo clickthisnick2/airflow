@@ -348,7 +348,7 @@ class Trigger(Base):
         Delete up to one batch of triggers that have no dependent tasks, assets, or callbacks.
 
         Triggers have a one-to-many relationship to task instances, so we need to clean those up first.
-        Afterward we can drop unreferenced triggers; later triggerer loops drain any remaining batches.
+        Afterward we can drop unreferenced triggers; later cleanup passes drain any remaining batches.
 
         Database errors are not retried; to retry, run the call again in a new transaction.
         """
