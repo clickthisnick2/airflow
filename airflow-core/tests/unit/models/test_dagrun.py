@@ -47,6 +47,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm.attributes import instance_state
 from sqlalchemy.orm.exc import StaleDataError
 
 from airflow import settings
@@ -1243,6 +1244,159 @@ class TestDagRun:
         assert {ti.state for ti in downstream} == {downstream_state}
         rereads = [sql for sql in statements if "task_instance.id IN" in sql]
         assert not rereads, rereads
+
+    def test_scheduling_fetch_attaches_dag_run_without_joining_it(self, dag_maker, session):
+        """Unfinished TIs reuse the already-loaded DagRun instead of joining it again."""
+        with dag_maker(session=session):
+            EmptyOperator(task_id="upstream") >> EmptyOperator(task_id="downstream")
+        dag_run = dag_maker.create_dagrun()
+        dag_id, run_id, dag_run_pk = dag_run.dag_id, dag_run.run_id, dag_run.id
+        session.expire_all()
+        dag_run = session.get(DagRun, dag_run_pk)
+        assert dag_run is not None
+
+        with capture_orm_selects("task_instance") as statements:
+            decision = dag_run.task_instance_scheduling_decisions(session=session)
+            attached = [
+                (ti.task_id, ti.dag_run is dag_run, ti.logical_date) for ti in decision.unfinished_tis
+            ]
+
+        unfinished_selects = [
+            sql
+            for sql in statements
+            if "task_instance" in sql.lower() and "dag_run" in sql.lower() and "JOIN" in sql.upper()
+        ]
+        assert [ti.task_id for ti in decision.schedulable_tis] == ["upstream"]
+        assert attached == [
+            ("downstream", True, dag_run.logical_date),
+            ("upstream", True, dag_run.logical_date),
+        ]
+        assert not unfinished_selects, unfinished_selects
+        assert dag_id == dag_run.dag_id
+        assert run_id == dag_run.run_id
+
+    def test_scheduling_fetch_defers_unused_wide_columns(self, dag_maker, session):
+        """A normal scheduling pass neither selects nor lazy-loads execution-only TI columns."""
+        deferred = ("executor_config", "context_carrier", "next_kwargs", "hostname", "unixname")
+        with dag_maker(session=session):
+            EmptyOperator(task_id="upstream") >> EmptyOperator(task_id="downstream")
+        dag_run = dag_maker.create_dagrun()
+        for ti in dag_run.get_task_instances(session=session):
+            ti.hostname = "worker-1"
+            ti.unixname = "airflow"
+            ti.executor_config = {"pod_override": {"metadata": {"name": "x"}}}
+            ti.context_carrier = {"traceparent": "00-abc"}
+            ti.next_kwargs = {"event": "payload"}
+        session.flush()
+        dag_run_pk = dag_run.id
+        session.expire_all()
+        dag_run = session.get(DagRun, dag_run_pk)
+        assert dag_run is not None
+
+        with capture_orm_selects("task_instance") as statements:
+            decision = dag_run.task_instance_scheduling_decisions(session=session)
+            unloaded = {
+                ti.task_id: instance_state(ti).unloaded.intersection(deferred)
+                for ti in decision.unfinished_tis
+            }
+
+        assert [ti.task_id for ti in decision.schedulable_tis] == ["upstream"]
+        assert unloaded == {"downstream": set(deferred), "upstream": set(deferred)}
+        selected_deferred = [
+            sql
+            for sql in statements
+            if any(re.search(rf"\btask_instance\.{column}\b", sql) for column in deferred)
+        ]
+        assert not selected_deferred, selected_deferred
+
+        unfinished = {ti.task_id: ti for ti in decision.unfinished_tis}
+        assert unfinished["upstream"].hostname == "worker-1"
+        assert unfinished["upstream"].unixname == "airflow"
+        assert unfinished["upstream"].executor_config == {"pod_override": {"metadata": {"name": "x"}}}
+        assert unfinished["upstream"].context_carrier == {"traceparent": "00-abc"}
+        assert unfinished["upstream"].next_kwargs == {"event": "payload"}
+
+    def test_scheduling_decisions_match_full_task_instance_attributes(self, dag_maker, session):
+        """Scheduling decisions and loaded TI fields stay the same as a full unfinished fetch."""
+        with dag_maker(session=session):
+            EmptyOperator(task_id="upstream") >> EmptyOperator(task_id="downstream")
+        dag_run = dag_maker.create_dagrun()
+        upstream = dag_run.get_task_instance("upstream", session=session)
+        upstream.state = TaskInstanceState.SUCCESS
+        session.flush()
+
+        full_unfinished = {
+            ti.task_id: {
+                "id": ti.id,
+                "task_id": ti.task_id,
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "map_index": ti.map_index,
+                "region_id": ti.region_id,
+                "state": ti.state,
+                "try_number": ti.try_number,
+                "max_tries": ti.max_tries,
+                "pool": ti.pool,
+                "pool_slots": ti.pool_slots,
+                "queue": ti.queue,
+                "priority_weight": ti.priority_weight,
+                "operator": ti.operator,
+                "start_date": ti.start_date,
+                "end_date": ti.end_date,
+                "queued_dttm": ti.queued_dttm,
+                "scheduled_dttm": ti.scheduled_dttm,
+            }
+            for ti in DagRun.fetch_task_instances(
+                dag_id=dag_run.dag_id,
+                run_id=dag_run.run_id,
+                state=State.unfinished,
+                session=session,
+            )
+        }
+        dag_run_pk = dag_run.id
+        session.expire_all()
+        dag_run = session.get(DagRun, dag_run_pk)
+        assert dag_run is not None
+        decision = dag_run.task_instance_scheduling_decisions(session=session)
+
+        assert [ti.task_id for ti in decision.schedulable_tis] == ["downstream"]
+        assert [ti.task_id for ti in decision.unfinished_tis] == ["downstream"]
+        scheduled = decision.unfinished_tis[0]
+        full = full_unfinished["downstream"]
+        assert {name: getattr(scheduled, name) for name in full} == full
+        assert scheduled.task.task_id == "downstream"
+
+    def test_get_task_instances_still_joins_dag_run_and_loads_wide_columns(self, dag_maker, session):
+        """Non-scheduling callers keep the joined DagRun and the full TaskInstance row."""
+        with dag_maker(session=session):
+            EmptyOperator(task_id="t1")
+            EmptyOperator(task_id="t2")
+        dag_run = dag_maker.create_dagrun()
+        dag_id, run_id = dag_run.dag_id, dag_run.run_id
+        session.expunge_all()
+
+        with capture_orm_selects("task_instance") as statements:
+            tis = DagRun.fetch_task_instances(dag_id=dag_id, run_id=run_id, session=session)
+            joined = [ti.dag_run.run_id for ti in tis]
+            loaded = [
+                instance_state(ti).unloaded.intersection(
+                    {"executor_config", "context_carrier", "next_kwargs", "hostname", "unixname"}
+                )
+                for ti in tis
+            ]
+
+        assert [ti.task_id for ti in tis] == ["t1", "t2"]
+        assert joined == [run_id, run_id]
+        assert loaded == [set(), set()]
+        assert statements
+        assert any("JOIN dag_run" in sql or "JOIN dag_run AS" in sql for sql in statements), statements
+        assert any("task_instance.executor_config" in sql for sql in statements), statements
+        assert any("task_instance.hostname" in sql for sql in statements), statements
+
+        with capture_orm_selects("task_instance") as get_statements:
+            got = session.get(DagRun, tis[0].dag_run.id).get_task_instances(session=session)
+        assert [ti.task_id for ti in got] == ["t1", "t2"]
+        assert any("task_instance.unixname" in sql for sql in get_statements), get_statements
 
     def test_get_latest_runs(self, dag_maker, session):
         with dag_maker(
