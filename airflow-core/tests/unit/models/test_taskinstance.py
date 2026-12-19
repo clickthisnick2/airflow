@@ -5965,6 +5965,84 @@ def test_set_state_keeps_retry_policy_columns_while_up_for_retry(dag_maker, sess
 
 
 @pytest.mark.db_test
+def test_set_state_flush_false_defers_database_write(dag_maker, session):
+    """flush=False applies the state change in memory and leaves the write to the caller."""
+    with dag_maker("test_set_state_flush_false"):
+        EmptyOperator(task_id="t1")
+    dag_run = dag_maker.create_dagrun()
+    ti = dag_run.get_task_instance("t1", session=session)
+    start = timezone.utcnow()
+    ti.state = TaskInstanceState.RUNNING
+    ti.start_date = start
+    session.flush()
+
+    changed = ti.set_state(TaskInstanceState.SKIPPED, session=session, flush=False)
+
+    assert changed is True
+    assert ti.state == TaskInstanceState.SKIPPED
+    assert ti.end_date is not None
+    with session.no_autoflush:
+        db_state, db_end_date = session.execute(
+            select(TaskInstance.state, TaskInstance.end_date).where(TaskInstance.id == ti.id)
+        ).one()
+    assert db_state == TaskInstanceState.RUNNING
+    assert db_end_date is None
+
+    session.flush()
+    session.expire(ti)
+    assert ti.state == TaskInstanceState.SKIPPED
+    assert ti.end_date is not None
+
+
+@pytest.mark.db_test
+def test_set_state_returns_false_when_already_in_target_state(dag_maker, session):
+    """A second skip must not rewrite timestamps that the first skip already stored."""
+    with dag_maker("test_set_state_already_skipped"):
+        EmptyOperator(task_id="t1")
+    dag_run = dag_maker.create_dagrun()
+    ti = dag_run.get_task_instance("t1", session=session)
+    now = timezone.utcnow().replace(microsecond=0)
+    ti.state = TaskInstanceState.SKIPPED
+    ti.start_date = now - datetime.timedelta(minutes=5)
+    ti.end_date = now - datetime.timedelta(minutes=4)
+    ti.duration = 60.0
+    session.flush()
+
+    changed = ti.set_state(TaskInstanceState.SKIPPED, session=session, flush=False)
+
+    assert changed is False
+    assert ti.state == TaskInstanceState.SKIPPED
+    assert ti.start_date == now - datetime.timedelta(minutes=5)
+    assert ti.end_date == now - datetime.timedelta(minutes=4)
+    assert ti.duration == 60.0
+
+
+@pytest.mark.db_test
+def test_set_state_returns_false_for_archived_attempt(dag_maker, session):
+    """Archived attempts stay out of the working set, so set_state must not mutate them."""
+    with dag_maker("test_set_state_archived_attempt"):
+        EmptyOperator(task_id="t1")
+    dag_run = dag_maker.create_dagrun()
+    ti = dag_run.get_task_instance("t1", session=session)
+    start = timezone.utcnow()
+    ti.state = TaskInstanceState.RUNNING
+    ti.start_date = start
+    session.flush()
+    ti.archive(reason="retry", session=session)
+    archived_state = ti.state
+    archived_end_date = ti.end_date
+    archived_duration = ti.duration
+
+    changed = ti.set_state(TaskInstanceState.SKIPPED, session=session, flush=False)
+
+    assert changed is False
+    assert ti.working_set is None
+    assert ti.state == archived_state
+    assert ti.end_date == archived_end_date
+    assert ti.duration == archived_duration
+
+
+@pytest.mark.db_test
 def test_clear_task_instances_clears_retry_policy_columns(dag_maker, session):
     """Neither column may survive the clear."""
     with dag_maker("test_clear_retry_policy_columns"):

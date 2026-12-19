@@ -1734,12 +1734,13 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         return self.executor
 
     @provide_session
-    def set_state(self, state: str | None, *, session: Session = NEW_SESSION) -> bool:
+    def set_state(self, state: str | None, *, session: Session = NEW_SESSION, flush: bool = True) -> bool:
         """
         Set TaskInstance state.
 
         :param state: State to set for the TI
         :param session: SQLAlchemy ORM Session
+        :param flush: Whether to flush the session after applying the state change
         :return: Was the state changed
         """
         if self.state == state or (self.working_set is None and inspect(self).has_identity):
@@ -1762,7 +1763,8 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             self.end_date = self.end_date or current_time
             self.duration = (self.end_date - self.start_date).total_seconds()
         session.merge(self)
-        session.flush()
+        if flush:
+            session.flush()
         return True
 
     @property
