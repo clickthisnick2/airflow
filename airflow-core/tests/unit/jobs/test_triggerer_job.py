@@ -720,6 +720,85 @@ def test_run_once_stops_waiting_when_the_runner_needs_handling(jobless_superviso
     TriggerRunnerSupervisor.clean_unused.assert_called_once()
 
 
+def _patch_run_once_clock(mocker, clock: list[float]) -> None:
+    fake_time = mocker.patch("airflow.jobs.triggerer_job_runner.time", autospec=True)
+    fake_time.monotonic.side_effect = lambda: clock[0]
+
+    def finish_wait(self, remaining):
+        clock[0] += remaining
+
+    mocker.patch.object(
+        TriggerRunnerSupervisor, "_service_subprocess", autospec=True, side_effect=finish_wait
+    )
+
+
+def _patch_run_once_assignment_and_cleanup(mocker):
+    assign_unassigned = mocker.patch.object(Trigger, "assign_unassigned", autospec=True)
+    mocker.patch.object(Trigger, "ids_for_triggerer", autospec=True, return_value=[])
+    mocker.patch.object(TriggerRunnerSupervisor, "update_triggers", autospec=True)
+    clean_unused = mocker.patch.object(Trigger, "clean_unused", autospec=True)
+    for name in (
+        "handle_events",
+        "handle_recovered_triggers",
+        "handle_failed_triggers",
+        "heartbeat",
+        "emit_metrics",
+    ):
+        mocker.patch.object(TriggerRunnerSupervisor, name, autospec=True)
+    return assign_unassigned, clean_unused
+
+
+@pytest.mark.parametrize("interval", [10.0, 30.0])
+def test_run_once_assigns_unassigned_every_loop_and_cleans_unused_on_interval(
+    supervisor_builder, mocker, interval
+):
+    """Assignment runs every loop; unused-trigger cleanup waits for the configured interval."""
+    supervisor = supervisor_builder()
+    assign_unassigned, clean_unused = _patch_run_once_assignment_and_cleanup(mocker)
+    clock = [100.0]
+    _patch_run_once_clock(mocker, clock)
+
+    def run_loop_at(now: float) -> None:
+        clock[0] = now
+        supervisor.run_once()
+
+    with conf_vars({("triggerer", "unreferenced_triggers_cleanup_interval"): str(interval)}):
+        run_loop_at(100.0)
+        assert assign_unassigned.call_count == 1
+        clean_unused.assert_called_once()
+
+        run_loop_at(101.0)
+        run_loop_at(102.0)
+        assert assign_unassigned.call_count == 3
+        clean_unused.assert_called_once()
+
+        # First cleanup happens after the 1s wait, so the interval elapses one second later.
+        run_loop_at(100.0 + interval - 1.0)
+        assert assign_unassigned.call_count == 4
+        clean_unused.assert_called_once()
+
+        run_loop_at(100.0 + interval)
+        assert assign_unassigned.call_count == 5
+        assert clean_unused.call_count == 2
+        assign_unassigned.assert_called_with(
+            supervisor.job.id,
+            supervisor.capacity,
+            supervisor.health_check_threshold,
+            queues=supervisor.queues,
+            team_name=supervisor.team_name,
+        )
+
+
+@pytest.mark.parametrize("interval", [0, -1, 0.0])
+def test_clean_unused_if_due_rejects_non_positive_interval(jobless_supervisor, interval):
+    with conf_vars({("triggerer", "unreferenced_triggers_cleanup_interval"): str(interval)}):
+        with pytest.raises(
+            ValueError,
+            match=r"\[triggerer\] unreferenced_triggers_cleanup_interval must be greater than 0",
+        ):
+            jobless_supervisor.clean_unused_if_due()
+
+
 @pytest.fixture
 def jobless_supervisor(mocker):
     """Build a TriggerRunnerSupervisor with ``job=None`` for testing the optional-job path."""

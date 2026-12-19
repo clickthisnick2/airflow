@@ -762,6 +762,8 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
     trigger_kinds: dict[int, str] = attrs.field(factory=dict, init=False)
     # Raised by _service_subprocess after the in-flight response is fully sent.
     _output_handler_error: Exception | None = attrs.field(init=False, default=None)
+    # Monotonic timestamp of the last unused-trigger cleanup; None until the first pass.
+    _last_unused_cleanup: float | None = attrs.field(init=False, default=None)
 
     def is_alive(self) -> bool:
         # Set by `_service_subprocess` in the loop
@@ -1091,7 +1093,7 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         self.handle_events()
         self.handle_recovered_triggers()
         self.handle_failed_triggers()
-        self.clean_unused()
+        self.clean_unused_if_due()
         self.heartbeat()
         self.watcher_logs.maybe_handle_orphaned_trigger_logs(self.job.id if self.job is not None else None)
 
@@ -1172,6 +1174,17 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         # asset events that are rolled back.
         for callback in callbacks:
             callback()
+
+    def clean_unused_if_due(self) -> None:
+        """Delete unused triggers when the cleanup interval has elapsed."""
+        interval = conf.getfloat("triggerer", "unreferenced_triggers_cleanup_interval", fallback=30.0)
+        if interval <= 0:
+            raise ValueError("[triggerer] unreferenced_triggers_cleanup_interval must be greater than 0")
+        now = time.monotonic()
+        if self._last_unused_cleanup is not None and now - self._last_unused_cleanup < interval:
+            return
+        self.clean_unused()
+        self._last_unused_cleanup = time.monotonic()
 
     def clean_unused(self) -> None:
         """Remove triggers that are no longer needed, retrying database errors in a new transaction."""

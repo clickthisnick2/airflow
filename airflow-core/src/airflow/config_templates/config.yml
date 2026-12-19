@@ -3223,12 +3223,21 @@ triggerer:
       default: "50"
     unreferenced_triggers_cleanup_batch_size:
       description: |
-        Maximum number of unreferenced triggers deleted in one triggerer loop and database
-        transaction. Remaining triggers are handled in later triggerer loops. This value must be at least 1.
+        Maximum number of unreferenced triggers deleted in one cleanup pass and database
+        transaction. Remaining triggers are handled in later cleanup passes. This value must be at least 1.
       version_added: 3.4.0
       type: integer
       example: ~
       default: "500"
+    unreferenced_triggers_cleanup_interval:
+      description: |
+        How often (in seconds) each triggerer deletes unreferenced triggers. Trigger assignment still
+        runs every supervisor loop (about once a second). A longer interval reduces metadata-database
+        load when many triggerers run the same global cleanup. This value must be greater than 0.
+      version_added: 3.5.0
+      type: float
+      example: ~
+      default: "30.0"
     on_kill_timeout:
       description: |
         Maximum number of seconds the triggerer will wait for ``BaseTrigger.on_kill()`` to complete
