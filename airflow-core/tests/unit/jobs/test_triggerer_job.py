@@ -91,6 +91,7 @@ from airflow.jobs.triggerer_job_runner import (
 from airflow.logging.remote import RemoteLogIO
 from airflow.models import Connection, DagModel, DagRun, Trigger, Variable
 from airflow.models.asset import AssetEvent, AssetModel, AssetWatcherModel
+from airflow.models.callback import TriggererCallback
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagbag import DBDagBag
 from airflow.models.dagbundle import DagBundleModel
@@ -108,6 +109,7 @@ from airflow.sdk.api.client import Client
 from airflow.sdk.api.datamodels._generated import AssetStateStoreResponse
 from airflow.sdk.bases.xcom import _current_trigger_ti
 from airflow.sdk.definitions._internal.loop import create_loop
+from airflow.sdk.definitions.callback import AsyncCallback
 from airflow.sdk.exceptions import ErrorType
 from airflow.sdk.execution_time import supervisor
 from airflow.sdk.execution_time.comms import (
@@ -154,9 +156,11 @@ from airflow.utils.session import create_session
 from airflow.utils.state import State, TaskInstanceState
 from airflow.utils.types import DagRunType
 
+from tests_common.test_utils.asserts import capture_orm_selects
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import (
     clear_db_assets,
+    clear_db_callbacks,
     clear_db_connections,
     clear_db_dag_bundles,
     clear_db_dags,
@@ -312,6 +316,69 @@ def test_build_trigger_workloads_preserves_region_and_projects_public_map_index(
     assert workload.ti.map_index == -1
     assert workload.ti.region_index == 2
     assert workload.ti.region_id == region.id
+
+
+def test_build_trigger_workloads_for_task_watcher_and_callback_triggers(
+    session, supervisor_builder, dag_maker
+):
+    """Workload creation still works for every trigger kind after ``bulk_fetch`` stopped joining jobs."""
+    job = Job(heartrate=10, state=State.RUNNING)
+    session.add(job)
+    session.flush()
+
+    task_trigger = Trigger.from_object(TimeDeltaTrigger(datetime.timedelta(days=7)))
+    watcher_trigger = Trigger.from_object(SuccessTrigger())
+    callback_trigger = Trigger.from_object(SuccessTrigger())
+    for trigger in (task_trigger, watcher_trigger, callback_trigger):
+        trigger.triggerer_id = job.id
+        session.add(trigger)
+    session.flush()
+
+    with dag_maker(serialized=True):
+        EmptyOperator(task_id="deferred_task")
+    task_instance = dag_maker.create_dagrun().task_instances[0]
+    task_instance.state = TaskInstanceState.DEFERRED
+    task_instance.trigger_id = task_trigger.id
+
+    asset = AssetModel(name="workload_asset", uri="s3://bucket/key")
+    asset.add_trigger(watcher_trigger, "workload_watcher")
+    session.add(asset)
+
+    callback = TriggererCallback(callback_def=AsyncCallback("classpath.log.error"))
+    callback.trigger = callback_trigger
+    session.add(callback)
+    session.commit()
+
+    supervisor = supervisor_builder(job=job)
+    trigger_ids = {task_trigger.id, watcher_trigger.id, callback_trigger.id}
+
+    with (
+        capture_orm_selects("job") as job_selects,
+        capture_orm_selects("job_team") as job_team_selects,
+        create_session() as fetch_session,
+    ):
+        fetched = supervisor.fetch_trigger_details(trigger_ids, session=fetch_session)
+        assert set(fetched) == trigger_ids
+        assert fetched[task_trigger.id].task_instance is not None
+        assert fetched[task_trigger.id].task_instance.id == task_instance.id
+        assert fetched[watcher_trigger.id].task_instance is None
+        assert fetched[callback_trigger.id].task_instance is None
+        # Caller reads these while building workloads; they must already be usable.
+        assert fetched[task_trigger.id].task_instance.dag_version_id
+        assert fetched[watcher_trigger.id].assets
+        assert fetched[callback_trigger.id].callback is not None
+
+    assert job_selects == []
+    assert job_team_selects == []
+
+    workloads_by_id = {workload.id: workload for workload in supervisor.build_trigger_workloads(trigger_ids)}
+    assert set(workloads_by_id) == trigger_ids
+    assert workloads_by_id[task_trigger.id].ti is not None
+    assert workloads_by_id[watcher_trigger.id].ti is None
+    assert workloads_by_id[watcher_trigger.id].watched_assets == {"workload_asset": "s3://bucket/key"}
+    assert workloads_by_id[callback_trigger.id].ti is None
+    clear_db_callbacks()
+    clear_db_assets()
 
 
 def test_capacity_decode():

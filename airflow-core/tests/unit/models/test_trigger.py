@@ -28,7 +28,7 @@ import pytz
 import sqlalchemy as sa
 import time_machine
 from cryptography.fernet import Fernet
-from sqlalchemy import delete, event, func, insert, select, text, update
+from sqlalchemy import delete, event, func, insert, inspect as sa_inspect, select, text, update
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.exc import OperationalError
 
@@ -128,6 +128,138 @@ def test_fetch_trigger_ids_with_non_task_associations(session):
     session.commit()
     results = Trigger.fetch_trigger_ids_with_non_task_associations()
     assert results == {asset_trigger.id, callback_trigger.id}
+
+
+def _normalize_sql(statement: str) -> str:
+    return " ".join(statement.replace('"', "").replace("`", "").lower().split())
+
+
+def _assert_bulk_fetch_sql_skips_unused_joins(
+    trigger_selects: list[str],
+    task_instance_selects: list[str],
+    job_selects: list[str],
+    job_team_selects: list[str],
+) -> None:
+    assert trigger_selects
+    assert task_instance_selects
+    assert job_selects == []
+    assert job_team_selects == []
+    for statement in trigger_selects + task_instance_selects:
+        normalized = _normalize_sql(statement)
+        assert " join job" not in normalized
+        assert " join job_team" not in normalized
+    for statement in task_instance_selects:
+        # The selectinload query must not back-join the trigger row it already has.
+        assert " join trigger" not in _normalize_sql(statement)
+
+
+@pytest.mark.parametrize("trigger_count", [1, 3])
+def test_bulk_fetch_loads_task_instances_without_job_queries(
+    session, create_task_instance, testing_team, trigger_count
+):
+    """``bulk_fetch`` eager-loads each trigger's task instance and skips unused job joins."""
+    job = Job(heartrate=10, state=State.RUNNING)
+    job.team_names = [testing_team.name]
+    session.add(job)
+    session.flush()
+
+    trigger_ids: list[int] = []
+    task_instance_ids: list[Any] = []
+    for i in range(trigger_count):
+        trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+        trigger.triggerer_id = job.id
+        session.add(trigger)
+        session.flush()
+        task_instance = create_task_instance(
+            session=session,
+            logical_date=timezone.utcnow(),
+            state=State.DEFERRED,
+            dag_id=f"bulk_fetch_dag_{i}",
+            task_id=f"task_{i}",
+        )
+        task_instance.trigger_id = trigger.id
+        trigger_ids.append(trigger.id)
+        task_instance_ids.append(task_instance.id)
+
+    session.commit()
+    session.expire_all()
+
+    with (
+        capture_orm_selects("trigger") as trigger_selects,
+        capture_orm_selects("task_instance") as task_instance_selects,
+        capture_orm_selects("job") as job_selects,
+        capture_orm_selects("job_team") as job_team_selects,
+        assert_queries_count(2, session=session),
+    ):
+        fetched = Trigger.bulk_fetch(trigger_ids, session=session)
+        assert set(fetched) == set(trigger_ids)
+        for trigger_id, task_instance_id in zip(trigger_ids, task_instance_ids, strict=True):
+            trigger = fetched[trigger_id]
+            assert trigger.task_instance is not None
+            assert trigger.task_instance.id == task_instance_id
+            assert "task_instance" not in sa_inspect(trigger).unloaded
+            # Fields the triggerer reads while building a task workload.
+            assert trigger.task_instance.task_id
+            assert trigger.task_instance.dag_id
+            _ = trigger.task_instance.trigger_timeout
+            _ = trigger.task_instance.dag_version_id
+
+    _assert_bulk_fetch_sql_skips_unused_joins(
+        trigger_selects, task_instance_selects, job_selects, job_team_selects
+    )
+
+
+def test_bulk_fetch_returns_task_watcher_and_callback_triggers_without_job_queries(
+    session, create_task_instance, testing_team
+):
+    """``bulk_fetch`` hydrates every trigger kind the triggerer starts, without job joins."""
+    job = Job(heartrate=10, state=State.RUNNING)
+    job.team_names = [testing_team.name]
+    session.add(job)
+    session.flush()
+
+    task_trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+    watcher_trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+    callback_trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+    for trigger in (task_trigger, watcher_trigger, callback_trigger):
+        trigger.triggerer_id = job.id
+        session.add(trigger)
+    session.flush()
+
+    task_instance = create_task_instance(
+        session=session, logical_date=timezone.utcnow(), state=State.DEFERRED
+    )
+    task_instance.trigger_id = task_trigger.id
+
+    asset = AssetModel("bulk_fetch_asset")
+    asset.add_trigger(watcher_trigger, "bulk_fetch_watcher")
+    session.add(asset)
+
+    callback = TriggererCallback(callback_def=AsyncCallback("classpath.log.error"))
+    callback.trigger = callback_trigger
+    session.add(callback)
+    session.commit()
+    session.expire_all()
+
+    trigger_ids = [task_trigger.id, watcher_trigger.id, callback_trigger.id]
+    with (
+        capture_orm_selects("trigger") as trigger_selects,
+        capture_orm_selects("task_instance") as task_instance_selects,
+        capture_orm_selects("job") as job_selects,
+        capture_orm_selects("job_team") as job_team_selects,
+        assert_queries_count(2, session=session),
+    ):
+        fetched = Trigger.bulk_fetch(trigger_ids, session=session)
+        assert set(fetched) == set(trigger_ids)
+        assert fetched[task_trigger.id].task_instance is not None
+        assert fetched[task_trigger.id].task_instance.id == task_instance.id
+        assert fetched[watcher_trigger.id].task_instance is None
+        assert fetched[callback_trigger.id].task_instance is None
+        assert "task_instance" not in sa_inspect(fetched[task_trigger.id]).unloaded
+
+    _assert_bulk_fetch_sql_skips_unused_joins(
+        trigger_selects, task_instance_selects, job_selects, job_team_selects
+    )
 
 
 @pytest.mark.backend("sqlite")
