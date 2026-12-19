@@ -6914,8 +6914,11 @@ class TestSchedulerJob:
         ):
             EmptyOperator(task_id="running")
             EmptyOperator(task_id="queued")
+            EmptyOperator(task_id="scheduled")
+            EmptyOperator(task_id="deferred")
             EmptyOperator(task_id="unstarted")
             EmptyOperator(task_id="retry")
+            EmptyOperator(task_id="already_skipped")
             EmptyOperator(task_id="done")
 
         now = timezone.utcnow().replace(microsecond=0)
@@ -6929,6 +6932,14 @@ class TestSchedulerJob:
         queued.state = TaskInstanceState.QUEUED
         queued.queued_dttm = now - datetime.timedelta(minutes=2)
 
+        scheduled = dr.get_task_instance("scheduled", session=session)
+        scheduled.state = TaskInstanceState.SCHEDULED
+        scheduled.scheduled_dttm = now - datetime.timedelta(minutes=3)
+
+        deferred = dr.get_task_instance("deferred", session=session)
+        deferred.state = TaskInstanceState.DEFERRED
+        deferred.start_date = now - datetime.timedelta(minutes=8)
+
         unstarted = dr.get_task_instance("unstarted", session=session)
         unstarted.state = None
 
@@ -6940,6 +6951,12 @@ class TestSchedulerJob:
         retry.retry_reason = "rate limit"
         retry.retry_delay_override = 300.0
         retry.retry_at = now + datetime.timedelta(minutes=5)
+
+        already_skipped = dr.get_task_instance("already_skipped", session=session)
+        already_skipped.state = TaskInstanceState.SKIPPED
+        already_skipped.start_date = now - datetime.timedelta(minutes=40)
+        already_skipped.end_date = now - datetime.timedelta(minutes=35)
+        already_skipped.duration = 300.0
 
         done = dr.get_task_instance("done", session=session)
         done.state = TaskInstanceState.SUCCESS
@@ -6969,6 +6986,19 @@ class TestSchedulerJob:
         assert queued.duration == 0.0
         assert queued.queued_dttm == now - datetime.timedelta(minutes=2)
 
+        session.refresh(scheduled)
+        assert scheduled.state == TaskInstanceState.SKIPPED
+        assert scheduled.start_date == now
+        assert scheduled.end_date == now
+        assert scheduled.duration == 0.0
+        assert scheduled.scheduled_dttm == now - datetime.timedelta(minutes=3)
+
+        session.refresh(deferred)
+        assert deferred.state == TaskInstanceState.SKIPPED
+        assert deferred.start_date == now - datetime.timedelta(minutes=8)
+        assert deferred.end_date == now
+        assert deferred.duration == 480.0
+
         session.refresh(unstarted)
         assert unstarted.state == TaskInstanceState.SKIPPED
         assert unstarted.start_date == now
@@ -6984,11 +7014,74 @@ class TestSchedulerJob:
         assert retry.retry_delay_override is None
         assert retry.retry_at is None
 
+        session.refresh(already_skipped)
+        assert already_skipped.state == TaskInstanceState.SKIPPED
+        assert already_skipped.start_date == now - datetime.timedelta(minutes=40)
+        assert already_skipped.end_date == now - datetime.timedelta(minutes=35)
+        assert already_skipped.duration == 300.0
+
         session.refresh(done)
         assert done.state == TaskInstanceState.SUCCESS
         assert done.start_date == now - datetime.timedelta(minutes=30)
         assert done.end_date == now - datetime.timedelta(minutes=25)
         assert done.duration == 300.0
+
+        session.rollback()
+        session.close()
+
+    def test_dagrun_timeout_leaves_archived_attempt_unchanged(self, dag_maker):
+        """Timeout skips the live attempt and leaves the archived history row untouched."""
+        session = settings.Session()
+        with dag_maker(
+            dag_id="test_scheduler_dagrun_timeout_archived_attempt",
+            dagrun_timeout=datetime.timedelta(seconds=60),
+            session=session,
+        ):
+            EmptyOperator(task_id="live")
+            EmptyOperator(task_id="retried")
+
+        now = timezone.utcnow().replace(microsecond=0)
+        dr = dag_maker.create_dagrun(start_date=now - datetime.timedelta(days=1))
+        live = dr.get_task_instance("live", session=session)
+        live.state = TaskInstanceState.RUNNING
+        live.start_date = now - datetime.timedelta(minutes=10)
+
+        retried = dr.get_task_instance("retried", session=session)
+        retried.state = TaskInstanceState.RUNNING
+        retried.start_date = now - datetime.timedelta(minutes=20)
+        session.flush()
+        archived_id = retried.id
+        with time_machine.travel(now, tick=False):
+            successor = retried.prepare_db_for_next_try(session=session)
+        successor.state = TaskInstanceState.RUNNING
+        successor.start_date = now - datetime.timedelta(minutes=4)
+        session.flush()
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+
+        with time_machine.travel(now, tick=False):
+            self.job_runner._schedule_dag_run(dr, session)
+        session.flush()
+
+        session.refresh(live)
+        assert live.state == TaskInstanceState.SKIPPED
+        assert live.end_date == now
+        assert live.duration == 600.0
+
+        session.refresh(successor)
+        assert successor.state == TaskInstanceState.SKIPPED
+        assert successor.start_date == now - datetime.timedelta(minutes=4)
+        assert successor.end_date == now
+        assert successor.duration == 240.0
+
+        archived = session.get(TaskInstance, archived_id)
+        assert archived is not None
+        assert archived.working_set is None
+        assert archived.state == TaskInstanceState.FAILED
+        assert archived.start_date == now - datetime.timedelta(minutes=20)
+        assert archived.end_date == now
+        assert archived.duration == 1200.0
 
         session.rollback()
         session.close()
