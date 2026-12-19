@@ -62,13 +62,16 @@ from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import (
     Mapped,
     declared_attr,
+    defer,
     joinedload,
+    lazyload,
     mapped_column,
     object_session,
     relationship,
     synonym,
     validates,
 )
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql.expression import false, select
 from sqlalchemy.sql.functions import coalesce
@@ -1582,10 +1585,48 @@ class DagRun(Base, LoggingMixin):
 
         return schedulable_tis, callback
 
+    def _fetch_unfinished_task_instances_for_scheduling(
+        self,
+        *,
+        task_ids: list[str] | None,
+        session: Session,
+    ) -> list[TI]:
+        """
+        Load unfinished task instances for a scheduling pass.
+
+        ``TI.dag_run`` is joined by default, which repeats this already-loaded run on
+        every row. Skip that join and attach ``self``. Defer columns the scheduling
+        path does not read.
+        """
+        unfinished_states = tuple(state for state in State.unfinished if state is not None)
+        stmt = (
+            select(TI)
+            .options(
+                lazyload(TI.dag_run),
+                defer(TI.executor_config),
+                defer(TI.context_carrier),
+                defer(TI.next_kwargs),
+                defer(TI.hostname),
+                defer(TI.unixname),
+            )
+            .where(
+                TI.dag_id == self.dag_id,
+                TI.run_id == self.run_id,
+                or_(TI.state.in_(unfinished_states), TI.state.is_(None)),
+            )
+            .order_by(TI.task_id, TI.region_id, TI.region_index)
+        )
+        if task_ids is not None:
+            stmt = stmt.where(TI.task_id.in_(task_ids))
+        unfinished_tis = list(session.scalars(stmt).all())
+        for ti in unfinished_tis:
+            set_committed_value(ti, "dag_run", self)
+        return unfinished_tis
+
     @provide_session
     def task_instance_scheduling_decisions(self, *, session: Session = NEW_SESSION) -> TISchedulingDecision:
         # Fetch finished task instances as lightweight read-only rows and only the
-        # unfinished ones as full ORM objects. Scheduling only reads finished ones, so
+        # unfinished ones as ORM objects. Scheduling only reads finished ones, so
         # hydrating them is pure overhead.
         #
         # Check if there are any pending TI changes.
@@ -1601,11 +1642,8 @@ class DagRun(Base, LoggingMixin):
         # Both queries restrict a partial Dag to the same subset, so no row outside it is
         # mistaken for an orphan and marked REMOVED.
         task_ids = DagRun._get_partial_task_ids(self.dag)
-        unfinished_tis = DagRun.fetch_task_instances(
-            dag_id=self.dag_id,
-            run_id=self.run_id,
+        unfinished_tis = self._fetch_unfinished_task_instances_for_scheduling(
             task_ids=task_ids,
-            state=State.unfinished,
             session=session,
         )
         finished_rows = DagRun.fetch_task_instances(
